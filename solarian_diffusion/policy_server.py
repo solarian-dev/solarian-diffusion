@@ -80,7 +80,11 @@ class DiffusionPolicyServer(PolicyServer):
         logger.info("Loading checkpoint from %s", ckpt_path)
         with open(ckpt_path, "rb") as f:
             payload = torch.load(f, map_location="cpu", pickle_module=dill)
-        cfg = payload["cfg"]
+        # Checkpoints trained before solarian-umi-skill was renamed to
+        # solarian-umi name their hydra targets under the old package.
+        cfg = OmegaConf.create(
+            OmegaConf.to_yaml(payload["cfg"]).replace("solarian_umi_skill.", "solarian_umi.")
+        )
         self.cfg = cfg
         logger.info("Model: %s", OmegaConf.select(cfg, "policy.obs_encoder.model_name"))
 
