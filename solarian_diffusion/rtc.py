@@ -187,6 +187,53 @@ def guided_sample(
     return trajectory
 
 
+def inpainted_sample(policy, global_cond, target, weights, generator=None):
+    """DDIM sampling with the previous chunk written into every step's denoised estimate.
+
+    Guidance steers the estimate through the network's Jacobian, and a model
+    confident of its mode has almost none: on the UMI cup checkpoint it moved
+    the committed prefix under a millimetre towards a target 20 mm away,
+    whatever ``beta``. This moves the estimate itself, ``weights`` of the way
+    to ``target``, and steps from there, so the network still denoises the
+    rest of the chunk around a prefix it is shown at every noise level. At
+    weight 1 the final step lands on the target exactly.
+    """
+    import torch
+
+    model = policy.model
+    scheduler = policy.noise_scheduler
+    prediction_type = scheduler.config.prediction_type
+    if prediction_type not in ("epsilon", "sample"):
+        raise NotImplementedError(
+            f"RTC inpainting supports epsilon and sample prediction, not {prediction_type!r}"
+        )
+
+    trajectory = torch.randn(
+        size=target.shape, dtype=target.dtype, device=target.device, generator=generator
+    )
+    scheduler.set_timesteps(policy.num_inference_steps)
+    alphas_cumprod = scheduler.alphas_cumprod.to(device=target.device, dtype=target.dtype)
+    mask = weights.reshape(1, -1, 1)
+
+    for t in scheduler.timesteps:
+        alpha_bar = alphas_cumprod[t]
+        sqrt_alpha = alpha_bar.sqrt()
+        sqrt_one_minus = (1.0 - alpha_bar).sqrt()
+        with torch.no_grad():
+            model_output = model(trajectory, t, local_cond=None, global_cond=global_cond)
+        if prediction_type == "epsilon":
+            denoised = (trajectory - sqrt_one_minus * model_output) / sqrt_alpha
+            denoised = denoised + mask * (target - denoised)
+            model_output = (trajectory - sqrt_alpha * denoised) / sqrt_one_minus
+        else:
+            model_output = model_output + mask * (target - model_output)
+        trajectory = scheduler.step(
+            model_output, t, trajectory, generator=generator, **policy.kwargs
+        ).prev_sample
+
+    return trajectory
+
+
 def predict_action(
     policy,
     obs_dict: Dict[str, Any],
@@ -195,12 +242,15 @@ def predict_action(
     prefix_horizon: int,
     beta: float = DEFAULT_BETA,
     schedule: PrefixSchedule = "exp",
+    generator=None,
+    method: Literal["guidance", "inpaint"] = "guidance",
 ) -> Dict[str, Any]:
     """``DiffusionUnetTimmPolicy.predict_action``, with RTC guidance.
 
     ``prev_action`` is the previous chunk already aligned to this chunk's
     indices — index ``i`` of both names the same instant — in unnormalized
-    action units, shape ``(B, H, A)``. ``prefix_horizon`` is ``H - s``.
+    action units, shape ``(B, H, A)``, or ``(H, A)`` for one chunk every
+    observation in the batch agrees with. ``prefix_horizon`` is ``H - s``.
 
     Returns the same ``action`` / ``action_pred`` keys as the stock path, plus
     the weights actually used and how closely the frozen prefix was matched.
@@ -228,7 +278,7 @@ def predict_action(
         np.asarray(prev_action), device=policy.device, dtype=policy.dtype
     )
     if target.ndim == 2:
-        target = target.unsqueeze(0)
+        target = target.unsqueeze(0).expand(batch, -1, -1)
     if target.shape != (batch, horizon, policy.action_dim):
         raise ValueError(
             f"prev_action must be {(batch, horizon, policy.action_dim)}, "
@@ -239,13 +289,19 @@ def predict_action(
     weights = prefix_weights(horizon, inference_delay, prefix_horizon, schedule)
     weights_t = torch.as_tensor(weights, device=policy.device, dtype=policy.dtype)
 
-    nsample = guided_sample(
-        policy,
-        global_cond=global_cond,
-        target=ntarget,
-        weights=weights_t,
-        beta=beta,
-    )
+    if method == "inpaint":
+        nsample = inpainted_sample(
+            policy, global_cond=global_cond, target=ntarget, weights=weights_t, generator=generator
+        )
+    else:
+        nsample = guided_sample(
+            policy,
+            global_cond=global_cond,
+            target=ntarget,
+            weights=weights_t,
+            beta=beta,
+            generator=generator,
+        )
     action_pred = policy.normalizer["action"].unnormalize(nsample)
 
     # How far the committed prefix moved despite being pinned. Small means the
